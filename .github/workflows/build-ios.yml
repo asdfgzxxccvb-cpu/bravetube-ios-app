@@ -1,62 +1,85 @@
-name: Build BraveTube iOS IPA
+name: Build BraveTube iOS IPA (v1.5.2)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-ios:
-    runs-on: macos-latest
+  build-ipa:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Unsigned Release App
+      - name: Install clang, lld, and packaging tools
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-          rm -rf _extracted
-          mkdir -p _extracted
-          unzip -qo bravetube_src.zip -d _extracted
-          cd _extracted/BraveTube
-          python3 Tools/generate_xcodeproj.py
-          xcodebuild \
-            -project BraveTube.xcodeproj \
-            -scheme BraveTube \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath "$GITHUB_WORKSPACE/build" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            clean build
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm python3-pil curl xz-utils zip unzip
 
-      - name: Package Unsigned IPA
+      - name: Extract BraveTube source
         run: |
-          cd "$GITHUB_WORKSPACE"
-          rm -rf Payload BraveTube_Apple_iOS_v1.5.2.ipa
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/BraveTube.app Payload/BraveTube.app
-          ditto -c -k --sequesterRsrc --keepParent Payload BraveTube_Apple_iOS_v1.5.2.ipa
+          mkdir -p src
+          unzip -q -o bravetube_src.zip -d src
+
+      - name: Download iPhoneOS 16.5 SDK
+        run: |
+          mkdir -p sdk
+          curl -fSL "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" -o sdk/iPhoneOS16.5.sdk.tar.xz
+          tar -xf sdk/iPhoneOS16.5.sdk.tar.xz -C sdk
+          SDK_DIR=$(find sdk -maxdepth 2 -name "iPhoneOS*.sdk" -type d | head -n 1)
+          echo "SDK_PATH=$(realpath "$SDK_DIR")" >> "$GITHUB_ENV"
+
+      - name: Cross-compile BraveTube arm64 Mach-O binary
+        run: |
+          mkdir -p build/Payload/BraveTube.app
+          clang \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -fuse-ld=lld \
+            -fobjc-arc \
+            -O2 \
+            -Wl,-adhoc_codesign \
+            -framework Foundation \
+            -framework UIKit \
+            -framework WebKit \
+            -framework AVFoundation \
+            -framework MediaPlayer \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            src/BraveTube/NativeObjC/BraveTubeIOS.m \
+            -o build/Payload/BraveTube.app/BraveTube
+          chmod +x build/Payload/BraveTube.app/BraveTube
+          file build/Payload/BraveTube.app/BraveTube
+
+      - name: Assemble BraveTube.app bundle and package IPA
+        run: |
+          APP="build/Payload/BraveTube.app"
+          cp src/BraveTube/NativeObjC/Info.plist "$APP/Info.plist"
+          printf "APPL????" > "$APP/PkgInfo"
+          cp src/BraveTube/BraveTube/Resources/BraveShieldsEngine.js "$APP/"
+          cp src/BraveTube/BraveTube/Resources/YouTubeGestureBridge.js "$APP/"
+          cp src/BraveTube/BraveTube/Resources/brave_content_rules.json "$APP/"
+          python3 -c 'from PIL import Image; img=Image.open("src/BraveTube/BraveTube/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png").convert("RGB"); [img.resize((s,s),Image.Resampling.LANCZOS).save(f"build/Payload/BraveTube.app/{n}","PNG") for n,s in [("AppIcon60x60@2x.png",120),("AppIcon60x60@3x.png",180),("AppIcon76x76@2x~ipad.png",152),("AppIcon83.5x83.5@2x~ipad.png",167)]]'
+          cd build
+          zip -r -9 "../BraveTube_Apple_iOS_v1.5.2.ipa" Payload
+          cd ..
           ls -lh BraveTube_Apple_iOS_v1.5.2.ipa
 
-      - name: Upload Unsigned IPA Artifact
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BraveTube-unsigned-ipa
+          name: BraveTube_Apple_iOS_v1.5.2
           path: BraveTube_Apple_iOS_v1.5.2.ipa
 
-      - name: Publish GitHub Release with IPA
-        continue-on-error: true
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd "$GITHUB_WORKSPACE"
-          TAG="v1.5.2-run-${{ github.run_number }}"
-          gh release create "$TAG" BraveTube_Apple_iOS_v1.5.2.ipa \
+          TAG="v1.5.2-build-${{ github.run_number }}"
+          gh release create "$TAG" "BraveTube_Apple_iOS_v1.5.2.ipa" \
             --title "BraveTube iOS v1.5.2 (Build ${{ github.run_number }})" \
-            --notes "Unsigned iOS IPA built on macos-15"
+            --notes "BraveTube v1.5.2 native arm64 iOS IPA (cross-compiled via LLVM clang + iPhoneOS16.5.sdk)."
